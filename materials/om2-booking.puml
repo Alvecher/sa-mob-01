@@ -1,0 +1,105 @@
+@startuml sequence-оформление-поездки
+' Sequence ОМ2, MOB-01: сотрудник оформляет поездку за счёт компании (вариант C2-A)
+' Тип связи в квадратных скобках: sync, async, batch, manual. Суммы хранятся в копейках (price_kop).
+skinparam defaultFontName Arial
+skinparam defaultFontSize 12
+skinparam dpi 170
+skinparam shadowing false
+skinparam maxMessageSize 330
+skinparam BoxPadding 8
+skinparam sequence {
+  ArrowColor #2b3a55
+  LifeLineBorderColor #8b95a5
+  ParticipantBorderColor #3b6fb6
+  ParticipantBackgroundColor #dbe9fb
+  ActorBorderColor #3b6fb6
+  ActorBackgroundColor #dbe9fb
+  GroupBorderColor #8b95a5
+  GroupBackgroundColor #ffffff
+  DividerBorderColor #8b95a5
+  NoteBackgroundColor #fff8e1
+  NoteBorderColor #c9a227
+}
+skinparam database {
+  BackgroundColor #ece4fb
+  BorderColor #6a4bbf
+}
+title Sequence: сотрудник оформляет поездку за счёт компании (вариант C2-A)\n[sync], [async], [batch], [manual]: тип интеграции. Суммы в копейках
+autonumber "<b>00"
+
+actor "Сотрудник" as E
+participant "Мобильное\nприложение" as APP
+box "Бэкенд сервиса: один процесс, одна БД" #F6F3FD
+  participant "Заказы\n(есть сейчас)" as ORD #ece4fb
+  participant "Корпоративные расчёты\n(новый модуль)" as CORP #d9c9f7
+  database "БД" as DB
+end box
+participant "Поставщик\nпоездки" as PRV #e9ecef
+participant "Сервис\nуведомлений" as NTF #e9ecef
+
+E -> APP : выбирает поездку,\nнажимает «Оплатить за счёт компании»
+note right of APP
+  Если сотрудник состоит в нескольких компаниях,
+  приложение показывает выбор (список компаний
+  уже есть в профиле) и подставляет company_id
+end note
+
+APP -> ORD : [sync, HTTPS/REST] POST /orders\n{offer_id, company_id, idempotency_key}
+ORD -> DB : создаёт заказ: trip_order(status=created,\nuser_id, company_id, price_kop).\nПовтор с тем же idempotency_key возвращает\nуже созданный заказ
+
+ORD -> CORP : [sync, вызов внутри процесса]\nreserve(order_id, user_id, company_id, price_kop)
+CORP -> DB : читает: company.status, company_member.status,\ncompany_member.monthly_limit_kop (или лимит компании),\ncompany_balance.available_kop, сумму ledger_entry\nсотрудника за текущий месяц; блокирует строку баланса\nдо шага 10 (одна транзакция)
+
+alt проверка не пройдена: компания не активна, сотрудник отключён,\nлимит месяца или баланс меньше стоимости
+  CORP --> ORD : отказ {reason, limit_left_kop}
+  ORD -> DB : trip_order(status=rejected, reject_reason)
+  ORD --> APP : 422 {reason, limit_left_kop}
+  APP --> E : «Лимит месяца: осталось 3 000 ₽,\nпоездка стоит 5 200 ₽» или другая причина
+  note over CORP, DB
+    Деньги не двигались, поэтому записи в ledger_entry нет.
+    Причину отказа поддержка видит в заказе (FR-11)
+  end note
+else проверка пройдена
+  CORP -> DB : одна транзакция: ledger_entry(type=hold, amount_kop,\nperiod, idempotency_key=order_id+hold),\ncompany_balance(available_kop −, held_kop +)
+  CORP --> ORD : hold_id, limit_left_kop
+
+  ORD -> PRV : [sync, HTTPS/API, таймаут 10 с]\nbook(offer_id, price_kop, idempotency_key=order_id)
+
+  alt поставщик ответил успехом
+    PRV --> ORD : билет или ваучер {provider_ref, файл или QR}
+    group одна транзакция БД
+      ORD -> CORP : [sync, вызов внутри процесса] confirm(hold_id)
+      CORP -> DB : ledger_entry(type=capture, parent=hold),\ncompany_balance(held_kop −)
+      ORD -> DB : ticket(order_id, type, provider_ref),\ntrip_order(status=issued), outbox_event(trip.issued)
+    end
+    ORD --> APP : 201 {order_id, status=issued, ticket, limit_left_kop}
+    APP --> E : билет в кабинете сотрудника,\nостаток лимита
+    ORD ->> NTF : [async, очередь outbox, повтор до успеха]\ntrip.issued {user_id, order_id}
+    NTF ->> E : push «Поездка оформлена»
+  else поставщик подтвердил окончательный бизнес-отказ: нет мест или цена изменилась
+    PRV --> ORD : ошибка {code}
+    ORD -> CORP : [sync, вызов внутри процесса] release(hold_id)
+    CORP -> DB : ledger_entry(type=release, parent=hold),\ncompany_balance(available_kop +, held_kop −)
+    ORD -> DB : trip_order(status=failed, reject_reason=provider_rejected)
+    ORD --> APP : 502 {reason=provider_rejected}
+    APP --> E : «Не удалось оформить, деньги не списаны»
+  else поставщик вернул 5xx или не ответил за 10 с: результат неизвестен
+    ORD -> DB : trip_order(status=pending_provider), hold остаётся
+    ORD --> APP : 202 {order_id, status=pending_provider}
+    APP --> E : «Проверяем оформление»
+    ORD -> PRV : [batch, фоновая задача каждые 5 минут]\nstatus(order_id)
+    PRV --> ORD : issued, окончательный отказ или исход неизвестен
+    note over ORD, DB
+      issued: сохраняем полученный билет и делаем confirm.
+      Окончательный отказ: release и заказ failed.
+      not_found без гарантии окончательного исхода, 5xx
+      или тайм-аут проверки: hold остаётся, продолжаем опрос.
+      Если через 30 минут с момента резерва исход неизвестен,
+      задача уходит в очередь поддержки [manual].
+      Резерв сохраняется до подтверждения исхода.
+      Так же фоновая задача берёт заказы, застрявшие в created
+      дольше 5 минут (сбой после резерва или после ответа поставщика)
+    end note
+  end
+end
+@enduml
